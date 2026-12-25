@@ -5,6 +5,7 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <esp_heap_caps.h>
 #include <nvs.h>
 #include <time.h>
 
@@ -135,6 +136,7 @@ static bool openLink(Shutter& s, const NimBLEAddress& addr, uint32_t timeoutMs) 
     return false;
   }
   s.client->setConnectTimeout(timeoutMs);
+  s.client->setConnectRetries(5);  // 接続の確立に失敗(574)したときの再試行。初期値の2回では足りないことがある
   Serial.printf("[BLE %d] %s に接続中\n", no, addr.toString().c_str());
   if (!s.client->connect(addr)) {
     Serial.printf("[BLE %d] 接続失敗 (%d)。距離と、My Windowアプリが接続中でないかを確認\n", no,
@@ -168,7 +170,7 @@ static bool openLink(Shutter& s, const NimBLEAddress& addr, uint32_t timeoutMs) 
     return false;
   }
   s.ready = true;
-  Serial.printf("[BLE %d] 準備完了。現在の状態: %s\n", no, lixil::name(s.lastState));
+  Serial.printf("[BLE %d] 準備完了。現在の状態: %s / 電波 %d dBm\n", no, lixil::name(s.lastState), s.client->getRssi());
   return true;
 }
 
@@ -359,7 +361,10 @@ static void runJob(const Job& job) {
       s.lastUse = millis();
       return;  // 結果は finishMove で送る
     case Op::Stop: ok = ensureReady(s, 10000) && pressKey(s, lixil::CODE_STOP); break;
-    case Op::Status: ok = ensureReady(s, 10000) && queryStatus(s, false) != State::Unknown; break;
+    case Op::Status:
+      ok = ensureReady(s, 10000) && queryStatus(s, false) != State::Unknown;
+      if (ok) Serial.printf("[BLE %d] 状態: %s / 電波 %d dBm\n", s.index + 1, lixil::name(s.lastState), s.client->getRssi());
+      break;
     case Op::Scan: doScan(); return;
     case Op::Diag: doDiag(); return;
     case Op::Pair: ok = doPair(s); break;
@@ -554,6 +559,8 @@ static void printInfo() {
                 WiFi.isConnected() ? "接続" : "未接続", matterlink::started() ? "動作中" : "停止中", matterlink::homes());
   Serial.printf("空きメモリ %u（最小 %u） / 保存領域の空き %u/%u\n", (unsigned)ESP.getFreeHeap(),
                 (unsigned)ESP.getMinFreeHeap(), (unsigned)nvs.free_entries, (unsigned)nvs.total_entries);
+  Serial.printf("内蔵の連続した空き %u / 外付けの空き %u\n",
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), (unsigned)ESP.getFreePsram());
   const int at = controls[0].autoClose.cfg.closeAtMin;
   if (at < 0) Serial.println("時刻で閉める OFF");
   else Serial.printf("時刻で閉める ON %02d:%02d\n", at / 60, at % 60);
@@ -660,6 +667,9 @@ static void handleSerial() {
 
 void setup() {
   Serial.begin(115200);
+#ifdef BOARD_HAS_PSRAM
+  heap_caps_malloc_extmem_enable(512);  // 512バイトを超える確保は外付けメモリから。内蔵メモリをWi-FiとBluetoothに残す
+#endif
   prefs.begin("shutter");
 #if IS_CORE2  // 画面で変えた設定があれば、config.h の初期値より優先する
   autoCloseOn = prefs.getBool("autoOn", autoCloseOn);

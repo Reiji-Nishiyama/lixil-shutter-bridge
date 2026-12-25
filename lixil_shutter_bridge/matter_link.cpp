@@ -16,6 +16,7 @@ namespace {
 matterlink::Actions actions;
 bool running = false;
 MatterWindowCovering covers[SHUTTER_COUNT];
+bool busy[SHUTTER_COUNT];  // 動作中か、指令の処理待ち。CHIPのロック中にだけ読み書きする
 
 // Matterの指令を直接受け取る。Arduinoライブラリの onOpen / onStop は目標位置から指令を推測するため、
 // 全開・全閉の位置で「止める」を受けると「開ける・閉める」と取り違える。そのため使わない
@@ -29,6 +30,11 @@ class Delegate : public WC::Delegate {
     if (target.IsNull()) return CHIP_ERROR_INCORRECT_STATE;
     const uint16_t t = target.Value();
     if (t != 0 && t != 10000) {
+      // Alexaの「停めて」は停止の指令ではなく、途中の位置の指定として届くため、動作中なら停止にする
+      if (busy[index]) {
+        Serial.printf("[Matter] 動作中に途中の位置(%u%%)が指定されたので停止します\n", t / 100);
+        return HandleStopMotion();
+      }
       Serial.println("[Matter] 途中の位置は指定できません。全開か全閉だけに対応しています");
       return CHIP_ERROR_INVALID_ARGUMENT;
     }
@@ -116,6 +122,7 @@ void update(uint8_t index, uint8_t closedPercent, Position::Motion motion, bool 
                      : motion == Position::Closing ? WC::OperationalState::MovingDownOrClose
                                                    : WC::OperationalState::Stall;
   Lock lock;
+  busy[index] = pending || motion != Position::Idle;
   WC::NPercent100ths current, target;
   WC::Attributes::CurrentPositionLiftPercent100ths::Get(ep, current);
   WC::Attributes::TargetPositionLiftPercent100ths::Get(ep, target);

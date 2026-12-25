@@ -120,6 +120,29 @@ void run(const Button& b) {
   }
 }
 
+// 画面と同じ電源IC(AXP192)をI2Cで操作する。レジスタはM5Stack公式ライブラリ(M5Core2)と同じ
+constexpr int AXP_BUS = 1, AXP_ADDR = 0x34, AXP_FREQ = 400000;
+bool hasAxp = false;
+bool vibrating = false;
+uint32_t vibrateStart = 0;
+
+void axpWrite(uint8_t reg, uint8_t bits, uint8_t keepMask) {  // keepMaskのビットは元の値を残す
+  lgfx::i2c::writeRegister8(AXP_BUS, AXP_ADDR, reg, bits, keepMask, AXP_FREQ);
+}
+
+// 振動モーターはLDO3につながっている
+void motor(bool on) {
+  if (!hasAxp) return;
+  axpWrite(0x12, on ? 0x08 : 0x00, 0xF7);
+  vibrating = on;
+}
+
+void vibrate() {
+  if (VIBRATE_MS <= 0) return;
+  vibrateStart = millis();
+  motor(true);
+}
+
 void wake(bool on) {
   awake = on;
   lcd.setBrightness(on ? SCREEN_BRIGHTNESS : 0);
@@ -148,6 +171,7 @@ void handleTouch() {
       ignoreUntilRelease = true;  // ボタンの外から滑らせて入っても反応させない
       return;
     }
+    vibrate();
     drawButton(buttons[pressed], true);
     if (buttons[pressed].kind == Button::Shutter && buttons[pressed].op == Op::Stop) run(buttons[pressed]);  // 停止は触れた瞬間に
   } else if (pressed >= 0) {
@@ -264,25 +288,31 @@ void begin(const Actions& a) {
   actions = a;
   lcd.begin();
   if (lcd.width() < lcd.height()) lcd.setRotation(lcd.getRotation() ^ 1);
+  const auto id = lgfx::i2c::readRegister8(AXP_BUS, AXP_ADDR, 0x03, AXP_FREQ);
+  hasAxp = id.has_value() && id.value() == 0x03;
+  if (hasAxp) {
+    motor(false);  // 振動中にリセットされても、電源ICは出力を保つので止める
+    // 下位4ビットがモーターの電圧。上位4ビットは画面の電源なので変えない
+    axpWrite(0x28, (constrain(VIBRATE_MV, 1800, 3300) - 1800) / 100, 0xF0);
+  }
   wake(true);
   lastTouch = millis();
 }
 
 // レジスタの値はM5Stack公式ライブラリ(M5Core2)と同じ。画面の電源と同じAXP192を、M5GFXのI2C経由で操作する
 void enablePortA() {
-  constexpr int BUS = 1, ADDR = 0x34, FREQ = 400000;
-  const auto id = lgfx::i2c::readRegister8(BUS, ADDR, 0x03, FREQ);
-  if (!id.has_value() || id.value() != 0x03) {
+  if (!hasAxp) {
     Serial.println("[電源] AXP192が見つかりません。Port Aの5V設定を省略します");
     return;
   }
-  lgfx::i2c::writeRegister8(BUS, ADDR, 0x91, 0xF0, 0x0F, FREQ);  // 外部5Vの逆流を防いでから
-  lgfx::i2c::writeRegister8(BUS, ADDR, 0x90, 0x02, 0xF8, FREQ);
-  lgfx::i2c::writeRegister8(BUS, ADDR, 0x12, 0x40, 0xFF, FREQ);
+  axpWrite(0x91, 0xF0, 0x0F);  // 外部5Vの逆流を防いでから
+  axpWrite(0x90, 0x02, 0xF8);
+  axpWrite(0x12, 0x40, 0xFF);
 }
 
 void tick(const ShutterView* shutters, const SystemView& system) {
   sys = system;
+  if (vibrating && millis() - vibrateStart >= VIBRATE_MS) motor(false);
   static uint32_t last = 0;
   if (millis() - last < 20) return;
   last = millis();
